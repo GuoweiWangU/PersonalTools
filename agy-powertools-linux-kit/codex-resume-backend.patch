@@ -1,0 +1,465 @@
+diff --git a/lib/codex-gui-monitor.mjs b/lib/codex-gui-monitor.mjs
+new file mode 100644
+index 0000000..49cea91
+--- /dev/null
++++ b/lib/codex-gui-monitor.mjs
+@@ -0,0 +1,243 @@
++import { execFile } from 'node:child_process';
++import {
++  closeSync,
++  existsSync,
++  openSync,
++  readdirSync,
++  readSync,
++  statSync
++} from 'node:fs';
++import { homedir } from 'node:os';
++import { basename, join } from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++
++const WORKING_WINDOW_MS = 35_000;
++const DEFAULT_SCAN_WINDOW_MS = 48 * 60 * 60_000; // 48 hours
++
++// In-memory state for completion detection across polls
++const prevWorkingState = new Map(); // threadId -> boolean
++const completedThreads = new Map(); // threadId -> { atMs, summary, detectedPaths }
++const rolloutTailCache = new Map(); // threadId -> { mtimeMs, summary, detectedPaths }
++
++function cleanText(raw, maxLen = 140) {
++  const s = String(raw || '')
++    .replace(/<[^>]+>/g, ' ')
++    .replace(/[*#`]+/g, '')
++    .replace(/\s+/g, ' ')
++    .trim();
++  if (!s) return '';
++  return s.length > maxLen ? `${s.slice(0, maxLen)}…` : s;
++}
++
++function sendMacCompletionNotification(title, summary) {
++  if (process.platform !== 'darwin') return;
++  if (process.env.AGY_POWERTOOLS_DISABLE_NOTIFICATIONS === '1') return;
++  const esc = s => String(s || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
++  const script = `display notification "${esc(summary || '已完成本轮工作，可在 Antigravity 左侧栏查看或接续')}" with title "Codex GUI 任务已完成" subtitle "${esc(title)}"`;
++  execFile('osascript', ['-e', script], () => {});
++}
++
++function findLatestCodexStateDb(home = homedir()) {
++  const codexHome = join(home, '.codex');
++  if (!existsSync(codexHome)) return null;
++  try {
++    const files = readdirSync(codexHome)
++      .filter(f => /^state_\d+\.sqlite$/.test(f))
++      .sort()
++      .reverse();
++    return files.length ? join(codexHome, files[0]) : null;
++  } catch {
++    return null;
++  }
++}
++
++function readRolloutTailSummary(threadId, rolloutPath, mtimeMs) {
++  if (!rolloutPath || !existsSync(rolloutPath)) {
++    return { summary: '', detectedPaths: [] };
++  }
++  const cached = rolloutTailCache.get(threadId);
++  if (cached && cached.mtimeMs === mtimeMs) {
++    return { summary: cached.summary, detectedPaths: cached.detectedPaths };
++  }
++
++  try {
++    const st = statSync(rolloutPath);
++    const size = st.size;
++    if (size === 0) return { summary: '', detectedPaths: [] };
++    const readSize = Math.min(size, 196608);
++    const start = size - readSize;
++    const fd = openSync(rolloutPath, 'r');
++    const buf = Buffer.alloc(readSize);
++    readSync(fd, buf, 0, readSize, start);
++    closeSync(fd);
++
++    const lines = buf.toString('utf8').split('\n');
++    if (start > 0 && lines.length > 1) lines.shift();
++
++    let latestAssistant = '';
++    for (let i = lines.length - 1; i >= 0; i--) {
++      const line = lines[i].trim();
++      if (!line) continue;
++      let obj;
++      try {
++        obj = JSON.parse(line);
++      } catch {
++        continue;
++      }
++      const p = obj.payload || {};
++      if (obj.type === 'event_msg' && p.type === 'agent_message' && p.message) {
++        latestAssistant = String(p.message);
++        break;
++      }
++      if (obj.type === 'response_item' && p.type === 'message' && p.role === 'assistant') {
++        const raw = Array.isArray(p.content)
++          ? p.content.map(c => c.text || c.output_text || '').join(' ')
++          : String(p.content || '');
++        if (raw.trim()) {
++          latestAssistant = raw;
++          break;
++        }
++      }
++    }
++
++    const pathMatches = latestAssistant.match(/\/Users\/[^\s`"'()\[\]<>，。；：]+/g) || [];
++    const detectedPaths = [...new Set(pathMatches.map(p => p.replace(/[.,;:!?]+$/, '')))].slice(0, 4);
++    const summary = cleanText(latestAssistant, 180);
++
++    rolloutTailCache.set(threadId, { mtimeMs, summary, detectedPaths });
++    return { summary, detectedPaths };
++  } catch {
++    return { summary: '', detectedPaths: [] };
++  }
++}
++
++export function listCodexGuiThreads({
++  home = homedir(),
++  limit = 16,
++  windowMs = DEFAULT_SCAN_WINDOW_MS,
++  notifyOnComplete = true
++} = {}) {
++  const now = Date.now();
++  const dbPath = findLatestCodexStateDb(home);
++  if (!dbPath) return [];
++
++  let db;
++  try {
++    db = new DatabaseSync(dbPath, { readOnly: true });
++    const cutoffSec = Math.floor((now - windowMs) / 1000);
++    const rows = db
++      .prepare(
++        `SELECT id, rollout_path, cwd, title, first_user_message, preview, name,
++                agent_nickname, agent_role, git_branch, model, reasoning_effort, updated_at, updated_at_ms
++         FROM threads
++         WHERE COALESCE(archived, 0) = 0
++           AND (updated_at >= ? OR updated_at_ms >= ?)
++         ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC
++         LIMIT ?`
++      )
++      .all(cutoffSec, now - windowMs, limit);
++
++    const threads = [];
++    for (const row of rows) {
++      const threadId = String(row.id || '').trim();
++      if (!threadId) continue;
++
++      let latestMs = Number(row.updated_at_ms || 0) || Number(row.updated_at || 0) * 1000;
++      let rolloutMtimeMs = 0;
++      if (row.rollout_path && existsSync(row.rollout_path)) {
++        try {
++          rolloutMtimeMs = statSync(row.rollout_path).mtimeMs;
++          if (rolloutMtimeMs > latestMs) latestMs = rolloutMtimeMs;
++        } catch {
++          // ignore
++        }
++      }
++
++      const isWorking = now - latestMs < WORKING_WINDOW_MS;
++      const wasWorking = prevWorkingState.get(threadId) === true;
++      prevWorkingState.set(threadId, isWorking);
++
++      const cwd = String(row.cwd || '');
++      const projectName = cwd ? basename(cwd) : '';
++      const rawTitle =
++        row.name
++        || row.agent_nickname
++        || cleanText(row.title || row.first_user_message, 28)
++        || (projectName ? `${projectName} (#${threadId.slice(-6)})` : `Codex #${threadId.slice(-6)}`);
++
++      if (isWorking) {
++        completedThreads.delete(threadId);
++      } else if (wasWorking && !isWorking) {
++        const tail = readRolloutTailSummary(threadId, row.rollout_path, rolloutMtimeMs || latestMs);
++        completedThreads.set(threadId, {
++          atMs: now,
++          summary: tail.summary,
++          detectedPaths: tail.detectedPaths
++        });
++        if (notifyOnComplete) {
++          sendMacCompletionNotification(rawTitle, tail.summary);
++        }
++      }
++
++      const completion = completedThreads.get(threadId) || null;
++      const tailInfo = completion || readRolloutTailSummary(threadId, row.rollout_path, rolloutMtimeMs || latestMs);
++
++      threads.push({
++        threadId,
++        shortId: threadId.slice(-8),
++        title: rawTitle,
++        cwd,
++        projectName,
++        gitBranch: String(row.git_branch || ''),
++        agentRole: String(row.agent_role || ''),
++        model: String(row.model || ''),
++        reasoningEffort: String(row.reasoning_effort || ''),
++        status: isWorking ? 'working' : completion ? 'completed' : 'idle',
++        isWorking,
++        justCompleted: Boolean(completion),
++        completedAtMs: completion?.atMs || 0,
++        updatedAtMs: latestMs,
++        summary: tailInfo.summary || cleanText(row.preview || row.title, 120),
++        detectedPaths: tailInfo.detectedPaths || [],
++        rolloutPath: String(row.rollout_path || '')
++      });
++    }
++
++    return threads;
++  } catch {
++    return [];
++  } finally {
++    try {
++      db?.close();
++    } catch {
++      // ignore
++    }
++  }
++}
++
++export function getCodexGuiThread(threadId, opts = {}) {
++  const cleanId = String(threadId || '').trim();
++  if (!cleanId) return null;
++  const list = listCodexGuiThreads({ ...opts, limit: 50, windowMs: 30 * 24 * 60 * 60_000, notifyOnComplete: false });
++  return list.find(t => t.threadId === cleanId || t.shortId === cleanId) || null;
++}
++
++export function dismissCodexGuiThread(threadId) {
++  const cleanId = String(threadId || '').trim();
++  if (!cleanId) return false;
++  return completedThreads.delete(cleanId);
++}
++
++export function activateCodexApp() {
++  return new Promise(resolve => {
++    if (process.platform !== 'darwin') return resolve({ ok: false });
++    const tryOpen = (apps, idx) => {
++      if (idx >= apps.length) return resolve({ ok: false });
++      execFile('open', ['-a', apps[idx]], err => {
++        if (!err) resolve({ ok: true, app: apps[idx] });
++        else tryOpen(apps, idx + 1);
++      });
++    };
++    tryOpen(['Codex', 'ChatGPT'], 0);
++  });
++}
+diff --git a/lib/external-agent.mjs b/lib/external-agent.mjs
+index c1742df..285cae9 100644
+--- a/lib/external-agent.mjs
++++ b/lib/external-agent.mjs
+@@ -31,6 +31,7 @@ import {
+   listCodexModels,
+   runCodexExec
+ } from './codex-bridge.mjs';
++import { getCodexGuiThread, listCodexGuiThreads } from './codex-gui-monitor.mjs';
+ import {
+   buildClaudeResumeCommand,
+   isValidClaudeEffort,
+@@ -4769,12 +4770,14 @@ export function createExternalAgentService({
+             };
+ 
+     const live = getWorkerStatus({ conversationId, includeUnscoped });
++    const codexGuiThreads = listCodexGuiThreads({ home, notifyOnComplete: false });
+     return {
+       ok: true,
+       enabled,
+       settings,
+       configured,
+       codex,
++      codexGuiThreads,
+       claude,
+       companions,
+       providers,
+@@ -6022,6 +6025,7 @@ export function createExternalAgentService({
+     contextWindow,
+     maxTokens,
+     sessionId = '',
++    codexThreadId = '',
+     initialSessionId = '',
+     parentConversationId = '',
+     conversationId = '',
+@@ -6083,29 +6087,49 @@ export function createExternalAgentService({
+     }
+ 
+     const explicitCwd = typeof cwd === 'string' ? cwd.trim() : '';
+-    const effectiveRole = typeof role === 'string' && role.trim() ? role.trim().slice(0, 80) : 'External Worker';
++    const cleanCodexThreadId = typeof codexThreadId === 'string' ? codexThreadId.trim() : '';
++    let attachedCodexThread = null;
++    if (cleanCodexThreadId) {
++      attachedCodexThread = getCodexGuiThread(cleanCodexThreadId, { home });
++      if (attachedCodexThread?.isWorking) {
++        return {
++          ok: false,
++          code: 'codex-thread-busy',
++          error: `Codex GUI thread "${attachedCodexThread.title}" (${attachedCodexThread.shortId}) is currently running. Wait for it to become idle before resuming.`
++        };
++      }
++    }
++    const effectiveRole = typeof role === 'string' && role.trim()
++      ? role.trim().slice(0, 80)
++      : (attachedCodexThread?.title ? `Codex: ${attachedCodexThread.title}`.slice(0, 80) : 'External Worker');
+     const resolvedParentConversationId = resolveParentConversationId({
+       explicitId: parentConversationId || conversationId,
+       meta,
+       toolName: 'external_worker_run',
+       prompt,
+       role: effectiveRole,
+-      cwd: explicitCwd,
+-      allowActiveIdFallback: Boolean(explicitCwd),
++      cwd: explicitCwd || attachedCodexThread?.cwd || '',
++      allowActiveIdFallback: Boolean(explicitCwd || attachedCodexThread?.cwd),
+       dataDir,
+       home,
+       env,
+       appDataDir,
+       now
+     });
+-    const effectiveCwd = explicitCwd || resolveConversationWorkspaceCwd({
++    const effectiveCwd = explicitCwd || attachedCodexThread?.cwd || resolveConversationWorkspaceCwd({
+       conversationId: resolvedParentConversationId, dataDir, home, now
+     });
+     if (!effectiveCwd) return makeCwdRequiredResponse();
+ 
+     let parsedTarget;
+     try {
+-      parsedTarget = resolveTargetOrDefault(target, settings);
++      const threadTarget = cleanCodexThreadId && attachedCodexThread?.model
++        ? `codex::${attachedCodexThread.model}`
++        : (cleanCodexThreadId ? 'codex::default' : '');
++      const effectiveTargetArg = cleanCodexThreadId && !target ? threadTarget : target;
++      parsedTarget = cleanCodexThreadId && attachedCodexThread?.model && !target
++        ? { kind: 'codex', isDefault: false, model: attachedCodexThread.model, targetLocked: false, requestedTarget: threadTarget }
++        : resolveTargetOrDefault(effectiveTargetArg, settings);
+     } catch (err) {
+       return { ok: false, code: err.code || 'invalid-target', error: err.message };
+     }
+@@ -6188,7 +6212,9 @@ export function createExternalAgentService({
+       requestedTarget: parsedTarget.requestedTarget || '',
+       effortLocked,
+       requestedReasoningEffort,
+-      reasoningEffort: effectiveReasoningEffort,
++      reasoningEffort: cleanCodexThreadId && !reasoningEffort
++        ? (attachedCodexThread?.reasoningEffort || '')
++        : effectiveReasoningEffort,
+       serviceTier: effectiveServiceTier,
+       images: imageCheck.images,
+       ephemeral: isEphemeral,
+@@ -6201,7 +6227,18 @@ export function createExternalAgentService({
+       signal,
+       onProgress,
+       initialSessionId: cleanInitialId,
+-      parentConversationId: resolvedParentConversationId
++      parentConversationId: resolvedParentConversationId,
++      ...(cleanCodexThreadId
++        ? {
++            resumeSession: {
++              codexThreadId: attachedCodexThread?.threadId || cleanCodexThreadId,
++              role: effectiveRole,
++              cwd: effectiveCwd,
++              ...(attachedCodexThread?.model ? { model: attachedCodexThread.model } : {}),
++              ...(attachedCodexThread?.reasoningEffort ? { reasoningEffort: attachedCodexThread.reasoningEffort } : {})
++            }
++          }
++        : {})
+     });
+   }
+ 
+diff --git a/lib/update-manager.mjs b/lib/update-manager.mjs
+index 7bccd01..37ed643 100644
+--- a/lib/update-manager.mjs
++++ b/lib/update-manager.mjs
+@@ -509,12 +509,43 @@ export function stageWorkerBootstrap(root, job) {
+   }
+ }
+ function bootstrapRoot(){return dirname(dirname(fileURLToPath(import.meta.url)));}
+-export async function startUpdate({currentVersion,expectedVersion,channel,home=homedir(),project=projectInfo(),fetcher,launch=launchWorker,attemptId,canStart}={}){
++function checkCustomPatchGuard(paths, home = homedir()) {
++  const selfRoot = dirname(dirname(fileURLToPath(import.meta.url)));
++  const candidates = [
++    paths?.root && join(paths.root, '.agy-custom-patch.json'),
++    paths?.plugin && join(paths.plugin, '.agy-custom-patch.json'),
++    join(home, '.gemini', 'config', 'plugins', 'agy-powertools', '.agy-custom-patch.json'),
++    join(selfRoot, '.agy-custom-patch.json')
++  ].filter(Boolean);
++  for (const markerPath of candidates) {
++    if (!existsSync(markerPath)) continue;
++    try {
++      return JSON.parse(readFileSync(markerPath, 'utf8'));
++    } catch {
++      return { id: 'custom-patch', sourceRoot: '' };
++    }
++  }
++  return null;
++}
++
++export async function startUpdate({currentVersion,expectedVersion,channel,home=homedir(),project=projectInfo(),fetcher,launch=launchWorker,attemptId,canStart,forceOverwriteCustomPatch=false}={}){
+   const state=await updateStatus(home,currentVersion);
+   const active = preparing || ['preparing','downloading','verifying','installing'].includes(state.status) && Date.now()-state.at<UPDATE_TIMEOUT_MS;
+   if (canStart && (active || !canStart() || (state.status === 'completed' && state.version === expectedVersion))) return { status: 'skipped' };
+   if(active)throw Error('更新正在进行');
+-  const paths=maintenancePaths(home);preparing=true;let job,lockNonce,handedOff=false;
++  const paths=maintenancePaths(home);
++  if (!forceOverwriteCustomPatch) {
++    const patchInfo = checkCustomPatchGuard(paths, home);
++    if (patchInfo) {
++      const hint = patchInfo.sourceRoot
++        ? `请在 ${patchInfo.sourceRoot} 运行 sh ./scripts/sync-upstream.sh 安全合并上游更新并重装。`
++        : '请从本地定制源码仓库合并上游更新后再重新安装。';
++      const err = new Error(`检测到本地定制补丁（${patchInfo.id || 'Codex GUI 桥接'}），已拦截在线覆盖更新以防功能丢失。${hint}`);
++      err.code = 'CUSTOM_PATCH_PROTECTED';
++      throw err;
++    }
++  }
++  preparing=true;let job,lockNonce,handedOff=false;
+   try{
+     const lockPath=updateLock(paths);
+     mkdirSync(paths.data,{recursive:true});
+diff --git a/scripts/external-agent-mcp.mjs b/scripts/external-agent-mcp.mjs
+index c8bd658..a1859ff 100644
+--- a/scripts/external-agent-mcp.mjs
++++ b/scripts/external-agent-mcp.mjs
+@@ -187,6 +187,10 @@ export const TOOLS = [
+           type: 'string',
+           description: 'Optional sessionId returned by a previous external_worker_run call. Pass with waitOnly: true to continue waiting for a running background worker, or with prompt after completion to continue that session with full conversation history.'
+         },
++        codexThreadId: {
++          type: 'string',
++          description: 'Optional existing local Codex GUI threadId (from external_list_workers.codexGuiThreads) to resume directly via codex exec resume while inheriting its full conversation history and workspace.'
++        },
+         role: {
+           type: 'string',
+           description: 'Short role title displayed in the Powertools subagent header and overview.'
+@@ -1546,6 +1550,9 @@ export function createExternalAgentMcpServer({
+       ephemeral: args.ephemeral,
+       maxSteps: args.maxSteps,
+       timeoutMs: workerTimeoutMs,
++      ...(typeof args.codexThreadId === 'string' && args.codexThreadId.trim()
++        ? { codexThreadId: args.codexThreadId.trim() }
++        : {}),
+       ...(args.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: args.idleTimeoutMs }),
+       onProgress: forwardProgress
+     };
+diff --git a/skills/external-subagent/SKILL.md b/skills/external-subagent/SKILL.md
+index e4b79c3..a1e368c 100644
+--- a/skills/external-subagent/SKILL.md
++++ b/skills/external-subagent/SKILL.md
+@@ -1,6 +1,6 @@
+ ---
+ name: external-subagent
+-description: Delegate local-codebase coding, refactoring, debugging, testing, or second-opinion review directly to the user's configured Direct-API model, local OpenAI Codex CLI, or local Claude Code CLI via the agy-powertools_external MCP server with native reactive wakeup and parallel batch wait.
++description: Delegate local-codebase coding, refactoring, debugging, testing, or second-opinion review directly to the user's configured Direct-API model, local OpenAI Codex CLI, or local Claude Code CLI — and inspect or resume existing local Codex GUI threads (via codexGuiThreads and codexThreadId) — through the agy-powertools_external MCP server with native reactive wakeup and parallel batch wait.
+ ---
+ 
+ # External Subagent Delegation
+@@ -29,6 +29,7 @@ Call these 4 tools directly with `call_mcp_tool`:
+ 3. `external_worker_run`
+    - Full autonomous workspace subagent with background execution, live session persistence, diff tracking, native reactive wakeup, and context window / tok/s telemetry.
+    - Always pass `prompt` and the absolute project `cwd` when starting a worker or following up on a finished session. For `waitOnly: true`, pass the `sessionId` and omit `prompt` and `cwd`.
++   - To resume an existing local **Codex GUI** thread directly (from `external_list_workers.codexGuiThreads`), pass `codexThreadId` (e.g. `external_worker_run({ codexThreadId, prompt, cwd })`); this runs `codex exec resume` on that exact Codex GUI thread and wakes Antigravity on completion.
+    - Optional arguments include `target`, `sessionId`, `role`, `permission`, `reasoningEffort`, `serviceTier` (Codex only), `images` (Codex only), `ephemeral` (disables native CLI persistence and resume; for Claude Code also omits prompt, steps, and output body from local run records), `maxSteps`, `timeoutMs` (total background execution time), `idleTimeoutMs`, `waitMs` (per-call wait), `async` (boolean, uses `waitMs: 0` unless a positive `waitMs` is supplied), `batchId` (optional shared batch ID), and `notifyOnComplete` (boolean, defaults to `true`). Omit `target` and `reasoningEffort` by default so the user's configured Settings target and effort are respected.
+ 4. `external_wait_workers`
+    - Await or inspect a batch of one or more background workers and arm a single coalesced native Antigravity reactive wakeup when members are still running.

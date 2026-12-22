@@ -1,0 +1,8 @@
+# Global Cross-Harness Codex Rule
+
+When the user asks in natural language to check, message, hand off to, or continue an existing local **Codex** session (e.g., "让 Codex 的「统一数据索引agent」去修…", "把回执交给 Codex 的「Bench提升计划」", "看看 Codex 线程的状态"):
+
+1. **Always** use the `agy-powertools_external` MCP server directly — do NOT ask the user to manually switch windows or copy/paste prompts into Codex.
+2. Call `external_list_workers` first and locate the matching session in `codexGuiThreads` by title, project, or branch to obtain its exact `threadId` and `cwd`.
+3. Call `external_worker_run({ codexThreadId, cwd, prompt, async: true })` (always pass `async: true` so the tool call returns immediately instead of blocking the chat UI for 60-120s). Tell the user in 1 short sentence which Codex thread was launched and that they can watch live progress in the right-hand Powertools Subagents panel. When it returns `stillRunning: true` with `wakeArmed: true`, stop polling and end your turn to wait for the automatic wakeup notification, then collect the result and report back to the user.
+4. **Keep written receipts (回执) as the source of truth**: When handing off to a Codex thread, pass the relevant receipt/ledger file path (e.g., the project's existing sync board or handoff ledger, or create a clear receipt file if none exists) and ask Codex to append/update its completion receipt (summary, changed files, verification results, and blockers). When Antigravity completes a review or decision, also write/update the corresponding review receipt so full context is preserved across sessions and context compactions.
